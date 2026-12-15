@@ -845,6 +845,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <div class="card-header">
                         <h3 class="card-title">Görüşmeler</h3>
                         <div class="card-tools d-flex gap-1">
+                            <button type="button" class="btn btn-outline-success btn-sm" id="btnExcelIndir">
+                                <i class="bi bi-download"></i> Excel İndir
+                            </button>
                             <?php if ($pagePermissions['can_add']): ?>
                             <button type="button" class="btn btn-success btn-sm" id="btnExcelYukle">
                                 <i class="bi bi-file-earmark-excel"></i> Excel Yükle
@@ -1776,6 +1779,46 @@ $(document).ready(() => {
         table.ajax.reload();
         loadStats();
     });
+});
+
+// ================================================================
+// Excel Export (filtreye uyan tüm kayıtlar, tüm alanlar)
+// ================================================================
+$(document).on('click', '#btnExcelIndir', function () {
+    const satirlar = table.rows({ search: 'applied', order: 'applied' }).data().toArray();
+    if (!satirlar.length) { showError('Kayıt Yok', 'Dışa aktarılacak kayıt bulunamadı.'); return; }
+
+    const etiket = html => html ? $('<div>').html(html).text().trim() : '';
+    const kolonlar = [
+        ['GÖRÜŞME TARİHİ',    d => d.GorusmeTarihi,                                   18],
+        ['KMDP',              d => d.KMDPAdi,                                         22],
+        ['ÜNVAN',             d => d.Cariler_Unvan,                                   35],
+        ['ÜRÜN KATEGORİ',     d => d.UrunKategoriAdi,                                 18],
+        ['YETKİLİ ADI',       d => d.YetkiliAdi,                                      22],
+        ['İLETİŞİM',          d => d.YetkiliTelefon,                                  16],
+        ['NEREDEN',           d => etiket(NEREDEN_ETIKETLER[d.IsletmeGorusmeleri_Nereden]) || d.IsletmeGorusmeleri_Nereden, 15],
+        ['KSY',               d => d.KSYAdi,                                          22],
+        ['GÖRÜŞME TİPİ',      d => etiket(TIP_ETIKETLER[d.IsletmeGorusmeleri_Tip]) || d.IsletmeGorusmeleri_Tip, 15],
+        ['DURUM',             d => d.DurumAdi,                                        18],
+        ['TAKİP TARİHİ',      d => (d.IsletmeGorusmeleri_TakipTarihi || '').substring(0, 10), 14],
+        ['AÇIKLAMA',          d => d.IsletmeGorusmeleri_Aciklama,                     50],
+        ['SONUÇ',             d => d.IsletmeGorusmeleri_Sonuc,                        50],
+        ['OLUŞTURAN',         d => d.OlusturanAdi,                                    22],
+        ['OLUŞTURMA TARİHİ',  d => d.OlusturmaTarihi,                                 18],
+        ['GÜNCELLEYEN',       d => d.GuncelleyenAdi,                                  22],
+        ['GÜNCELLEME TARİHİ', d => d.GuncellemeTarihi,                                18],
+    ];
+
+    const aoa = [kolonlar.map(k => k[0])]
+        .concat(satirlar.map(d => kolonlar.map(k => k[1](d) ?? '')));
+
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws['!cols']       = kolonlar.map(k => ({ wch: k[2] }));
+    ws['!autofilter'] = { ref: ws['!ref'] };
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Görüşmeler');
+    XLSX.writeFile(wb, `isletme-gorusmeleri_${new Date().toLocaleDateString('sv-SE')}.xlsx`);
 });
 
 // ================================================================

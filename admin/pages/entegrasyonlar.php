@@ -675,6 +675,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 <option value="">Seçin...</option>
                                 <option value="whatsapp_evolution">whatsapp_evolution</option>
                                 <option value="gmail">gmail</option>
+                                <option value="anthropic">anthropic</option>
                             </select>
                         </div>
                         <div class="col-md-6">
