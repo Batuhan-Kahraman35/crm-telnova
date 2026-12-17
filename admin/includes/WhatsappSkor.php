@@ -16,6 +16,8 @@
  *   kesim_saati   : gün kesim saati (0-23)
  *   model         : Claude model kodu
  *   sessizlik_dk  : hat bu süredir gelen mesaj almıyorsa skor gönderilmez (varsayılan 180)
+ *   sifir_departman : "sıfır çekenler" listesine girecek departman kodları (virgülle, ör. KSY);
+ *                     boşsa liste eklenmez. Yalnız satış grubunda üye olanlar listelenir.
  *   uyari_jid     : destek API'sine ulaşılamazsa uyarıların gideceği adres
  *   destek_eposta, destek_kategori_id, destek_oncelik_id, destek_cozuldu_id : uyarı talepleri
  *
@@ -197,9 +199,47 @@ class WhatsappSkor
             if ($adet > 0) $toplamSatirlari[] = "{$urun}: {$adet}";
         }
 
-        return '📊 ' . self::SKOR_BASLIK
-             . "\n\n" . self::CIZGI . "\n\n" . implode("\n\n", $kisiSatirlari)
-             . "\n\n" . self::CIZGI . "\n\n🧾 GENEL TOPLAM (" . array_sum($genel) . ")\n\n" . implode("\n", $toplamSatirlari);
+        $metin = '📊 ' . self::SKOR_BASLIK
+               . "\n\n" . self::CIZGI . "\n\n" . implode("\n\n", $kisiSatirlari)
+               . "\n\n" . self::CIZGI . "\n\n🧾 GENEL TOPLAM (" . array_sum($genel) . ")\n\n" . implode("\n", $toplamSatirlari);
+
+        $sifir = $this->sifirCekenler(array_keys($kisiler));
+        if ($sifir) {
+            $metin .= "\n\n" . self::CIZGI . "\n\n🚫 BUGÜN SIFIR ÇEKENLER\n\n" . implode("\n", $sifir);
+        }
+        return $metin;
+    }
+
+    /**
+     * Ekipte olup o gün satışı olmayanlar (ad sırasıyla).
+     * Ekip: sifir_departman ayarındaki departman kodlarının aktif kullanıcılarından
+     * satış grubunda üye olanlar. Ayar boşsa liste üretilmez.
+     */
+    private function sifirCekenler(array $satanlar): array
+    {
+        $kodlar = array_values(array_filter(array_map('trim', explode(',', $this->ayar('sifir_departman')))));
+        if (!$kodlar) return [];
+
+        $uyeler = $this->grupUyeleri();
+        $grupTel = array_flip(array_filter($uyeler));
+
+        $sifir = [];
+        foreach ($this->db->fetchAll("
+            SELECT k.kullanici_ad, k.kullanici_soyad, k.kullanici_telefon, k.kullanici_whatsapp_lid
+            FROM dbo.Kullanicilar k
+            INNER JOIN dbo.Kullanici_Departmanlar d ON d.departman_id = k.kullanici_departman_id
+            WHERE k.kullanici_durum = 1 AND d.departman_kod IN (" . implode(',', array_fill(0, count($kodlar), '?')) . ")
+        ", $kodlar) as $k) {
+            $ad  = self::adBuyuk($k['kullanici_ad'] . ' ' . $k['kullanici_soyad']);
+            $lid = self::kimlik((string)$k['kullanici_whatsapp_lid']);
+            $tel = substr(preg_replace('/\D/', '', (string)$k['kullanici_telefon']), -10);
+
+            $grupta = ($lid !== '' && isset($uyeler[$lid])) || (strlen($tel) === 10 && isset($grupTel[$tel]));
+            if ($ad !== '' && $grupta && !in_array($ad, $satanlar, true)) $sifir[] = $ad;
+        }
+
+        (new Collator('tr_TR'))->sort($sifir);
+        return $sifir;
     }
 
     /** Satışın kalemlerini "1 DSL, 1 ALO" biçiminde yazar */
@@ -242,7 +282,7 @@ class WhatsappSkor
                 SELECT kullanici_ad, kullanici_soyad, kullanici_telefon, kullanici_whatsapp_lid
                 FROM dbo.Kullanicilar WHERE kullanici_durum = 1
             ") as $k) {
-                $ad = mb_strtoupper(str_replace(['i', 'ı'], ['İ', 'I'], trim($k['kullanici_ad'] . ' ' . $k['kullanici_soyad'])), 'UTF-8');
+                $ad = self::adBuyuk($k['kullanici_ad'] . ' ' . $k['kullanici_soyad']);
                 if ($ad === '') continue;
 
                 $lid = self::kimlik((string)$k['kullanici_whatsapp_lid']);
@@ -262,13 +302,19 @@ class WhatsappSkor
         return $this->kisiler['tel'][$tel] ?? null;
     }
 
+    /** Adı Türkçe kurala göre büyük harfe çevirir */
+    private static function adBuyuk(string $ad): string
+    {
+        return mb_strtoupper(str_replace(['i', 'ı'], ['İ', 'I'], trim($ad)), 'UTF-8');
+    }
+
     /** "1234@lid" / "905xx:12@s.whatsapp.net" → "1234" / "905xx" */
     private static function kimlik(string $jid): string
     {
         return preg_replace('/\D/', '', preg_replace('/[:@].*$/', '', trim($jid)));
     }
 
-    /** @return array gizli kimlik => telefonun son 10 hanesi (numarası görünen üyeler) */
+    /** @return array gizli kimlik => telefonun son 10 hanesi (numarası gizli üyede boş) */
     private function grupUyeleri(): array
     {
         if ($this->uyeler !== null) return $this->uyeler;
@@ -281,7 +327,7 @@ class WhatsappSkor
         foreach ($cevap['participants'] ?? [] as $u) {
             foreach ([$u['id'] ?? '', $u['lid'] ?? ''] as $kimlik) {
                 $tel = preg_replace('/\D/', '', preg_replace('/[:@].*$/', '', (string)($u['phoneNumber'] ?? '')));
-                if (str_ends_with((string)$kimlik, '@lid') && $tel !== '') {
+                if (str_ends_with((string)$kimlik, '@lid')) {
                     $this->uyeler[self::kimlik((string)$kimlik)] = substr($tel, -10);
                 }
             }
