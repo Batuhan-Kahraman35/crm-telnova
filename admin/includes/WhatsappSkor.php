@@ -22,6 +22,7 @@
  *   destek_eposta, destek_kategori_id, destek_oncelik_id, destek_cozuldu_id : uyarı talepleri
  *
  * Ürünler: UrunKategorileri (skor_sira dolu olanlar, eş adlar skor_es_adlar).
+ * Puan = adet × skor_katsayi (ör. M2M 0,20); katsayısı 1 olmayan ürünün puanı ayrıca yazılır.
  * Kişi adı: Kullanicilar (kullanici_whatsapp_lid, yoksa telefonun son 10 hanesi).
  * API anahtarı: Entegrasyonlar (tip = anthropic).
  *
@@ -40,6 +41,7 @@ class WhatsappSkor
     private $hat;
     private $ayarlar;
     private $urunler  = null;
+    private $katsayi  = [];
     private $kisiler  = null;
     private $uyeler   = null;
 
@@ -180,28 +182,32 @@ class WhatsappSkor
         }
         if (!$kisiler) return '';
 
-        uasort($kisiler, fn($a, $b) => array_sum($b) <=> array_sum($a));
-
         $genel = array_fill_keys(array_keys($this->urunler()), 0);
+        $puan  = fn(array $adetler) => array_sum(array_map(fn($u, $a) => $a * ($this->katsayi[$u] ?? 1), array_keys($adetler), $adetler));
+        $sayi  = fn($x) => str_replace('.', ',', (string)round($x, 2));
+        $kalem = fn($urun, $adet) => ($this->katsayi[$urun] ?? 1) == 1 ? '' : ' (' . $sayi($adet * $this->katsayi[$urun]) . ' puan)';
+
+        uasort($kisiler, fn($a, $b) => $puan($b) <=> $puan($a));
+
         $kisiSatirlari = [];
         foreach ($kisiler as $ad => $adetler) {
             $parcalar = [];
             foreach ($genel as $urun => $_) {
                 if (empty($adetler[$urun])) continue;
-                $parcalar[]    = "{$adetler[$urun]} {$urun}";
+                $parcalar[]    = "{$adetler[$urun]} {$urun}" . $kalem($urun, $adetler[$urun]);
                 $genel[$urun] += $adetler[$urun];
             }
-            $kisiSatirlari[] = "👤 {$ad} (" . array_sum($adetler) . ') → ' . implode(' · ', $parcalar);
+            $kisiSatirlari[] = "👤 {$ad} (" . $sayi($puan($adetler)) . ') → ' . implode(' · ', $parcalar);
         }
 
         $toplamSatirlari = [];
         foreach ($genel as $urun => $adet) {
-            if ($adet > 0) $toplamSatirlari[] = "{$urun}: {$adet}";
+            if ($adet > 0) $toplamSatirlari[] = "{$urun}: {$adet}" . $kalem($urun, $adet);
         }
 
         $metin = '📊 ' . self::SKOR_BASLIK
                . "\n\n" . self::CIZGI . "\n\n" . implode("\n\n", $kisiSatirlari)
-               . "\n\n" . self::CIZGI . "\n\n🧾 GENEL TOPLAM (" . array_sum($genel) . ")\n\n" . implode("\n", $toplamSatirlari);
+               . "\n\n" . self::CIZGI . "\n\n🧾 GENEL TOPLAM (" . $sayi($puan($genel)) . ")\n\n" . implode("\n", $toplamSatirlari);
 
         $sifir = $this->sifirCekenler(array_keys($kisiler));
         if ($sifir) {
@@ -261,12 +267,14 @@ class WhatsappSkor
 
         $this->urunler = [];
         foreach ($this->db->fetchAll("
-            SELECT UrunKategorileri_adi AS ad, UrunKategorileri_skor_es_adlar AS es_adlar
+            SELECT UrunKategorileri_adi AS ad, UrunKategorileri_skor_es_adlar AS es_adlar,
+                   UrunKategorileri_skor_katsayi AS katsayi
             FROM dbo.UrunKategorileri
             WHERE Durum = 1 AND UrunKategorileri_skor_sira IS NOT NULL
             ORDER BY UrunKategorileri_skor_sira, UrunKategorileri_id
         ") as $u) {
             $this->urunler[(string)$u['ad']] = array_values(array_filter(array_map('trim', explode(',', (string)$u['es_adlar']))));
+            $this->katsayi[(string)$u['ad']] = (float)$u['katsayi'];
         }
         if (!$this->urunler) throw new RuntimeException('Skora girecek ürün tanımlı değil (UrunKategorileri_skor_sira).');
 
