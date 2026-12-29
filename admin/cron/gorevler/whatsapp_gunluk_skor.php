@@ -10,13 +10,19 @@
  *
  * Gün kapanmadan (kesim saatinden önce) yapılan çalışma "(SS:DD ARA RAPOR)" başlığıyla gider.
  * Gün kapanışında skor günü cumartesiyse haftalık (pazartesi–cumartesi), ayın son günüyse aylık özet de gönderilir.
+ * Haftalık özetle birlikte robotun haftalık gelişim raporu teknik_jid kişisine gider.
  * Aralıkta satış yoksa skor gönderilmez.
  * Hat sessizlik_dk (varsayılan 180) dakikadır gelen mesaj almıyorsa skor gönderilmez
  * (tarih verilen geçmiş gün çalışmalarında kontrol edilmez).
  *
  * Robotun karar veremediği durumlar (tanımsız kişi, bilinmeyen ürün, düzenlenen mesaj, mükerrer
  * satış, itiraz, düzeltme vb.) skordan sonra soru_jid grubuna "🤖 Skor robotu:" mesajıyla sorulur.
- * Aynı soru ikinci kez sorulmaz. Hata olursa aynı gruba bildirilir.
+ * Satış grubundaki görseller (satış formu, ekran görüntüsü) yapay zekâya okutulur; sesli mesajlar okunamaz,
+ * "Sesli mesaj" sorusu olarak yönetime sorulur.
+ * Gün kapanışında öz denetim yapılır: günün tüm mesajları kayıtlı satışlarla yapay zekâya karşılaştırılır,
+ * kaçırılan / yanlış adetli / satış olmayan mesajdan açılan kayıtlar da "Öz denetim" sorusu olarak gider.
+ * Aynı soru ikinci kez sorulmaz. Hatalar ve cevap görevinin
+ * CEVAP_SESSIZ_DK dakikadır çalışmaması yönetim grubuna değil, teknik_jid kişisine bildirilir.
  *
  * Ayarlar WhatsApp kanalının meta alanındaki "skor" nesnesindedir (bkz. WhatsappSkor.php).
  *
@@ -105,6 +111,30 @@ function gorev_whatsapp_gunluk_skor(array $params, $db): array
             $durumMetni .= $tur === 'hafta' ? ', haftalık özet' : ', aylık özet';
         }
 
+        // Haftalık özetle birlikte robotun gelişim raporu teknik kişiye gider
+        if (in_array('hafta', $turler, true)) {
+            try {
+                $gelisim = $skor->gelisimRaporu($skorGunu);
+                $cikti  .= "\n[GELISIM] " . ($onizleme ? 'gönderilmedi' : 'gönderildi') . "\n{$gelisim}\n";
+                if (!$onizleme) $skor->teknikBildir($gelisim);
+            } catch (Throwable $e) {
+                $cikti .= '[GELISIM HATA] ' . $e->getMessage() . "\n";
+            }
+        }
+
+        // Gün kapanışında öz denetim: günün mesajları kayıtlarla karşılaştırılır, kaçan/yanlış satışlar soruya eklenir
+        if (!$ara) {
+            try {
+                $denetim = $skor->ozDenetim($bas, $bitis, $onizleme ? $sonuc['yeni'] : [], array_filter(array_column($sonuc['sorular'], 'kaynak')));
+                $cikti  .= '[DENETIM] ' . count($denetim) . " bulgu\n";
+                foreach ($denetim as $d) $cikti .= "  [SORU] {$d['anahtar']}\n";
+                $sonuc['sorular'] = array_merge($sonuc['sorular'], $denetim);
+            } catch (Throwable $e) {
+                $cikti .= '[DENETIM HATA] ' . $e->getMessage() . "\n";
+                if (!$onizleme) gorev_whatsapp_gunluk_skor_teknik($skor, 'Öz denetim yapılamadı (' . date('d.m.Y H:i') . ").\n" . $e->getMessage(), $cikti);
+            }
+        }
+
         // Sorular skordan sonra: gönderilemezse skor yine gitmiş olur
         try {
             $soru = $skor->sorulariGonder($sonuc['sorular'], !$onizleme);
@@ -114,18 +144,36 @@ function gorev_whatsapp_gunluk_skor(array $params, $db): array
             }
         } catch (Throwable $e) {
             $cikti .= '[SORU HATA] ' . $e->getMessage() . "\n";
+            if (!$onizleme) gorev_whatsapp_gunluk_skor_teknik($skor, 'Sorular gönderilemedi (' . date('d.m.Y H:i') . ").\n" . $e->getMessage(), $cikti);
+        }
+
+        // Cevap görevi bir süredir başarılı çalışmıyorsa (durmuş, hata veriyor) teknik kişiye bildirilir
+        if (!$onizleme && $tarih === '') {
+            $sonCevap = $skor->sonBasarili('whatsapp_skor_cevap');
+            if (time() - $sonCevap > WhatsappSkor::CEVAP_SESSIZ_DK * 60) {
+                gorev_whatsapp_gunluk_skor_teknik($skor, 'Cevap görevi (whatsapp_skor_cevap) ' . WhatsappSkor::CEVAP_SESSIZ_DK
+                    . ' dakikadır başarılı çalışmadı. Son başarılı: ' . ($sonCevap ? date('d.m.Y H:i', $sonCevap) : 'yok')
+                    . '. Yönetim grubundaki cevaplar okunmuyor.', $cikti);
+            }
         }
 
         return ['durum' => 1, 'sonuc' => $durumMetni, 'cikti' => $cikti];
 
     } catch (Throwable $e) {
         if (!$onizleme && $skor !== null) {
-            try {
-                $skor->bildir('Skor üretilemedi (' . date('d.m.Y H:i') . ").\n" . $e->getMessage());
-            } catch (Throwable $e2) {
-                $cikti .= '[BILDIRIM HATA] ' . $e2->getMessage() . "\n";
-            }
+            gorev_whatsapp_gunluk_skor_teknik($skor, 'Skor üretilemedi (' . date('d.m.Y H:i') . ").\n" . $e->getMessage(), $cikti);
         }
         return ['durum' => 2, 'sonuc' => $e->getMessage(), 'cikti' => $cikti . '[HATA] ' . $e->getMessage() . "\n"];
+    }
+}
+
+/** Teknik bildirim; gönderilemezse görevi düşürmez, çıktıya yazar */
+function gorev_whatsapp_gunluk_skor_teknik(WhatsappSkor $skor, string $metin, string &$cikti): void
+{
+    try {
+        $skor->teknikBildir($metin);
+        $cikti .= '[TEKNIK] ' . strtok($metin, "\n") . "\n";
+    } catch (Throwable $e) {
+        $cikti .= '[BILDIRIM HATA] ' . $e->getMessage() . "\n";
     }
 }
