@@ -1268,7 +1268,9 @@ TXT;
                 $tur = isset($icerik['imageMessage']) ? 'gorsel' : (isset($icerik['audioMessage']) ? 'ses' : 'metin');
                 if ($tur === 'ses') $metin = '[sesli mesaj, ' . (int)($icerik['audioMessage']['seconds'] ?? 0) . ' sn]';
                 elseif ($tur === 'gorsel' && $metin === '') $metin = '[görsel]';
-                if ($metin === '' || str_contains($metin, self::SKOR_BASLIK) || str_starts_with($metin, '📊')) continue;
+                // Robot sorusunu alıntılayan cevaplar satış değildir; cevap görevinde işlenir
+                if ($metin === '' || str_contains($metin, self::SKOR_BASLIK) || str_starts_with($metin, '📊')
+                    || preg_match('/\*#\d+ · /u', $metin)) continue;
 
                 // Bazı kayıtlarda participant boş gelir, kimlik pushName alanındadır
                 $ad  = (string)($k['pushName'] ?? '');
