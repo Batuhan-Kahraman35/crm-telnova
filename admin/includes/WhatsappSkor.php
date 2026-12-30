@@ -1622,7 +1622,7 @@ TXT;
                 'kanal'       => $k['kanal'],
                 'metin'       => $metin,
                 'soru_nolari' => $nolar,
-                'alinti'      => mb_substr($alinti, 0, 300),
+                'alinti'      => mb_substr($alinti, 0, 1500),
             ];
         }
         usort($mesajlar, fn($a, $b) => $a['zaman'] <=> $b['zaman']);
@@ -1811,6 +1811,7 @@ Her mesajın hangi soruya cevap olduğunu (soru_no) ve robotun ne yapması gerek
 - Cevap kurallı yazılmak zorunda değildir; serbest, kısa veya dolaylı cevapları da anlamaya çalış.
 - kanal "ozel" olan mesajlar yazılım sorumlusunun robota özelden yazdıklarıdır; yönetim mesajı gibi değerlendir (cevap, talimat veya geri soru).
 - Cevap eksik, belirsiz veya çelişkiliyse o soruya işlem yazma; geri_sorular'a o sorunun numarasıyla (soru_no) kısa, net bir soru yaz. Hangi soruya ait olduğu belli değilse soru_no 0. Cevap tamamsa geri soru yazma. Sorularla ilgisiz sohbet için hiçbir şey yazma.
+- Cevap birden fazla işleme (ör. yoksay mı, başka bir ürün olarak sayılsın mı) götürecek şekilde okunabiliyorsa veya cevaptaki bir bilgi yazacağın işleme yansımıyorsa cevap belirsizdir; tahmin etme. Örnek: "X sayılmıyor, Y olarak yazılıyor" hem "X skora girmez" hem "X, Y olarak sayılır" demek olabilir. Geri soruda olası anlamları numaralı seçenek olarak yaz (her seçeneğin skora etkisiyle) ve numarayla cevap iste. Cevap yalnız bir numaraysa ve alıntıdaki robot mesajında numaralı seçenekler varsa o seçeneğin işlemini yaz.
 - Aynı soruya birden çok cevap varsa en son yazılan geçerlidir; öncekilerle çelişiyorsa yalnız sonuncunun işlemlerini yaz.
 
 İşlem türleri (tur):
