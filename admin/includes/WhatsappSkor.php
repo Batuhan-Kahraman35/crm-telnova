@@ -58,6 +58,10 @@ class WhatsappSkor
     const TEKNIK_SAAT  = 48;    // hatırlatmaya rağmen cevapsızsa teknik kişiye bildirilir
     const MESAI_BAS    = 9;     // hatırlatmalar yalnız bu saatler arasında gönderilir
     const MESAI_BIT    = 20;
+    const TEKRAR_DENEME   = 2;  // geçici API hatasında yeniden deneme sayısı
+    const TEKRAR_BEKLE_SN = 5;  // denemeler arası bekleme (5 sn, 10 sn)
+    const DUZELTME_GUN = 7;     // gönderilmiş skorların sonradan değişikliği bu kadar gün izlenir
+    const KAPALI_GUN   = 30;    // kapanmış soruya bu kadar gün içinde gelen düzeltme işlenir
     const SORU_TURLERI = [
         'kisi'       => 'Tanımsız kişi',
         'urun'       => 'Bilinmeyen ürün',
@@ -901,6 +905,89 @@ TXT;
         return $toplam;
     }
 
+    // ==========================================================
+    // Gönderilmiş skorların sonradan düzeltilmesi
+    // ==========================================================
+
+    /** Satışları kişi => ürün => adet toplamına çevirir (karşılaştırma ve kayıt için) */
+    public function skorOzeti(array $satislar): array
+    {
+        $ozet = [];
+        foreach ($satislar as $s) {
+            foreach ($s['kalemler'] as $urun => $adet) $ozet[$s['ad']][$urun] = ($ozet[$s['ad']][$urun] ?? 0) + (int)$adet;
+        }
+        ksort($ozet);
+        foreach ($ozet as &$u) ksort($u);
+        return $ozet;
+    }
+
+    /**
+     * Skor gününün en son gönderilen hâli (kişi => ürün => adet). Gün kapanışı ve düzeltme çalışmaları görev çıktısına
+     * "[SKOR] Y-m-d {json}" satırı yazar; bu satır yoksa (eski kayıtlar) gün kapanışı çıktısındaki satış satırlarından çıkarılır.
+     * Hiçbiri yoksa null.
+     */
+    public function gonderilenSkor(string $gun): ?array
+    {
+        $taban = "
+            SELECT TOP 1 l.CronCalismaLog_Cikti AS cikti
+            FROM dbo.CronCalismaLog l
+            INNER JOIN dbo.CronGorevler g ON g.CronGorevler_Id = l.CronCalismaLog_GorevId
+            WHERE g.CronGorevler_GorevKodu = 'whatsapp_gunluk_skor' AND l.CronCalismaLog_CalismaDurum = 1
+              AND ISNULL(l.CronCalismaLog_Parametreler, '') NOT LIKE '%\"onizleme\":1%'
+              AND l.CronCalismaLog_Cikti LIKE ?
+            ORDER BY l.CronCalismaLog_Id DESC";
+
+        $r = $this->db->fetchOne($taban, ['%[[]SKOR] ' . $gun . ' %']);
+        if ($r && preg_match('/^\[SKOR\] ' . preg_quote($gun, '/') . ' (\{.*\}|\[\])$/mu', (string)$r['cikti'], $e)) {
+            $ozet = json_decode($e[1], true);
+            if (is_array($ozet)) return $ozet;
+        }
+
+        $kesim = sprintf('%02d:00', (int)$this->ayar('kesim_saati', '19'));
+        $t     = strtotime($gun);
+        $r = $this->db->fetchOne($taban, ['[[]ARALIK] ' . date('d.m.Y', $t - 86400) . " {$kesim} - " . date('d.m.Y', $t) . " {$kesim}%"]);
+        // Tablo tabanlı skordan (v1.14.0) önceki çıktılar başka yöntemle hesaplandı; karşılaştırılmaz
+        if (!$r || !str_contains((string)$r['cikti'], ' sayilan satis')) return null;
+        $satislar = [];
+        if (preg_match_all('/^  \d\d\.\d\d \d\d:\d\d \| (.+?) \| .* \| (.+)$/mu', (string)$r['cikti'], $e, PREG_SET_ORDER)) {
+            foreach ($e as $x) {
+                $kalemler = [];
+                preg_match_all('/(\d+) ([^,]+)/u', $x[2], $p, PREG_SET_ORDER);
+                foreach ($p as $y) $kalemler[trim($y[2])] = (int)$y[1];
+                $satislar[] = ['ad' => trim($x[1]), 'kalemler' => $kalemler];
+            }
+        }
+        return $this->skorOzeti($satislar);
+    }
+
+    /**
+     * Son DUZELTME_GUN günün gönderilmiş skorlarını tablodaki güncel hâlle karşılaştırır.
+     * @return array ['metin' => string (boşsa fark yok), 'gunler' => [Y-m-d => güncel özet]] (yalnız farkı olan günler)
+     */
+    public function duzeltmeler(string $skorGunu): array
+    {
+        $satirlar = $gunler = [];
+        for ($i = self::DUZELTME_GUN; $i >= 1; $i--) {
+            $gun   = date('Y-m-d', strtotime("{$skorGunu} -{$i} day"));
+            $eski  = $this->gonderilenSkor($gun);
+            if ($eski === null) continue;
+            $yeni  = $this->skorOzeti($this->aralikSatislari($gun, $gun, false));
+            if ($eski == $yeni) continue;
+
+            $gunler[$gun] = $yeni;
+            foreach (array_unique(array_merge(array_keys($eski), array_keys($yeni))) as $ad) {
+                $fark = [];
+                foreach (array_unique(array_merge(array_keys($eski[$ad] ?? []), array_keys($yeni[$ad] ?? []))) as $urun) {
+                    $a = (int)($eski[$ad][$urun] ?? 0);
+                    $b = (int)($yeni[$ad][$urun] ?? 0);
+                    if ($a !== $b) $fark[] = "{$urun} {$a} → {$b}";
+                }
+                if ($fark) $satirlar[] = date('d.m', strtotime($gun)) . " · {$ad}: " . implode(', ', $fark);
+            }
+        }
+        return ['metin' => $satirlar ? "✏️ ÖNCEKİ GÜNLERE DÜZELTME\n\n" . implode("\n", $satirlar) : '', 'gunler' => $gunler];
+    }
+
     /** Ürün => adet dizisini skor sırasına dizer */
     private function urunSirasi(array $kalemler): array
     {
@@ -1561,11 +1648,12 @@ TXT;
             SELECT WhatsappSkorSorular_id AS id, WhatsappSkorSorular_anahtar AS anahtar, WhatsappSkorSorular_tur AS tur,
                    WhatsappSkorSorular_metin AS metin, WhatsappSkorSorular_satis_id AS satis_id,
                    WhatsappSkorSorular_skor_gunu AS gun, WhatsappSkorSorular_kaynak_mesaj AS kaynak,
-                   WhatsappSkorSorular_soru_mesaj AS soru_mesaj, OlusturmaTarihi AS olusturma
+                   WhatsappSkorSorular_soru_mesaj AS soru_mesaj, OlusturmaTarihi AS olusturma, WhatsappSkorSorular_islem AS islem
             FROM dbo.WhatsappSkorSorular
             WHERE Durum = 1 AND WhatsappSkorSorular_asama = 'soruldu' AND WhatsappSkorSorular_soru_mesaj IS NOT NULL
             ORDER BY WhatsappSkorSorular_id
         ") as $r) {
+            $r['kapali'] = false;
             $acik[(int)$r['id']] = $r;
         }
         // Açık soru olmasa da okunur: yönetim kendiliğinden talimat yazabilir
@@ -1610,22 +1698,57 @@ TXT;
             $ctx    = $icerik['extendedTextMessage']['contextInfo'] ?? $k['contextInfo'] ?? [];
             $yanit  = (string)($ctx['stanzaId'] ?? '');
             $alinti = trim((string)($ctx['quotedMessage']['conversation'] ?? $ctx['quotedMessage']['extendedTextMessage']['text'] ?? ''));
-            $nolar  = $yanit !== '' ? array_keys(array_filter($acik, fn($s) => $s['soru_mesaj'] === $yanit)) : [];
-            // Robotun rapor / geri soru / hatırlatma / teknik mesajına verilen yanıt: alıntıdaki açık soru numaraları
-            if (str_starts_with($alinti, '🤖 Skor robotu') && preg_match_all('/#(\d+)/', $alinti, $e)) {
-                $nolar = array_values(array_unique(array_merge($nolar, array_filter(array_map('intval', $e[1]), fn($n) => isset($acik[$n])))));
-            }
+            // Robotun rapor / geri soru / hatırlatma / teknik mesajına verilen yanıt: alıntıdaki soru numaraları
+            $anilan = str_starts_with($alinti, '🤖 Skor robotu') && preg_match_all('/#(\d+)/', $alinti, $e) ? array_map('intval', $e[1]) : [];
             $mesajlar[] = [
                 'id'          => $id,
                 'zaman'       => $zaman,
                 'kisi'        => $kisi,
                 'kanal'       => $k['kanal'],
                 'metin'       => $metin,
-                'soru_nolari' => $nolar,
+                'yanit'       => $yanit,
+                'anilan'      => $anilan,
                 'alinti'      => mb_substr($alinti, 0, 1500),
             ];
         }
         usort($mesajlar, fn($a, $b) => $a['zaman'] <=> $b['zaman']);
+
+        // Kapanmış soruya düzeltme: soru mesajı veya robotun #N geçen mesajı yanıtlandıysa ya da metinde #N geçiyorsa
+        // o soru KAPALI_GUN içinde kapandıysa yeniden ele alınır
+        $anilanNo = $anilanMesaj = [];
+        foreach ($mesajlar as $m) {
+            foreach ($m['anilan'] as $n) $anilanNo[$n] = true;
+            if (preg_match_all('/#(\d+)/', $m['metin'], $e)) foreach ($e[1] as $n) $anilanNo[(int)$n] = true;
+            if ($m['yanit'] !== '') $anilanMesaj[$m['yanit']] = true;
+        }
+        $anilanNo    = array_values(array_diff(array_keys($anilanNo), array_keys($acik)));
+        $anilanMesaj = array_keys($anilanMesaj);
+        if ($anilanNo || $anilanMesaj) {
+            $kosul = $param = [];
+            if ($anilanNo)    { $kosul[] = 'WhatsappSkorSorular_id IN (' . implode(',', array_fill(0, count($anilanNo), '?')) . ')'; $param = array_merge($param, $anilanNo); }
+            if ($anilanMesaj) { $kosul[] = 'WhatsappSkorSorular_soru_mesaj IN (' . implode(',', array_fill(0, count($anilanMesaj), '?')) . ')'; $param = array_merge($param, $anilanMesaj); }
+            foreach ($this->db->fetchAll("
+                SELECT WhatsappSkorSorular_id AS id, WhatsappSkorSorular_anahtar AS anahtar, WhatsappSkorSorular_tur AS tur,
+                       WhatsappSkorSorular_metin AS metin, WhatsappSkorSorular_satis_id AS satis_id,
+                       WhatsappSkorSorular_skor_gunu AS gun, WhatsappSkorSorular_kaynak_mesaj AS kaynak,
+                       WhatsappSkorSorular_soru_mesaj AS soru_mesaj, OlusturmaTarihi AS olusturma, WhatsappSkorSorular_islem AS islem,
+                       WhatsappSkorSorular_cevap AS cevap
+                FROM dbo.WhatsappSkorSorular
+                WHERE Durum = 1 AND WhatsappSkorSorular_asama IN ('uygulandi', 'cevaplandi') AND WhatsappSkorSorular_tur <> 'talimat'
+                  AND WhatsappSkorSorular_cevap_tarihi >= DATEADD(DAY, -" . self::KAPALI_GUN . ", GETDATE())
+                  AND (" . implode(' OR ', $kosul) . ")
+            ", $param) as $r) {
+                if (isset($acik[(int)$r['id']])) continue;
+                $r['kapali'] = true;
+                $acik[(int)$r['id']] = $r;
+            }
+            ksort($acik);
+        }
+        foreach ($mesajlar as &$m) {
+            $nolar = $m['yanit'] !== '' ? array_keys(array_filter($acik, fn($s) => $s['soru_mesaj'] === $m['yanit'])) : [];
+            $m['soru_nolari'] = array_values(array_unique(array_merge($nolar, array_filter($m['anilan'], fn($n) => isset($acik[$n])))));
+        }
+        unset($m);
         $sonuc['mesaj'] = count($mesajlar);
         if (!$mesajlar && !$geri) return $sonuc;
 
@@ -1651,8 +1774,9 @@ TXT;
             if ($metin === '') continue;
             $no = (int)$g['soru_no'];
             if (isset($acik[$no])) {
-                $bekleyen[$no] = true;
-                $metin = "#{$no}: {$metin}";
+                $bekleyen[$no] = $metin;
+                // Yapay zekâ metne numarayla başladıysa ikinci kez eklenmez
+                if (!preg_match('/^#' . $no . '\b/u', $metin)) $metin = "#{$no}: {$metin}";
             }
             $geri[$mesajlar[(int)$g['mesaj_no']]['kanal'] ?? 'grup'][] = $metin;
         }
@@ -1681,19 +1805,29 @@ TXT;
 
             $son   = end($g['mesajlar']);
             $bilgi = !array_filter($g['islemler'], fn($x) => $x['islem']['tur'] !== 'bilgi');
+            // Kapanmış soruya yalnız bilgi niteliğinde yazılan (teşekkür, onay) bir şey değiştirmez
+            if ($soru['kapali'] && $bilgi) continue;
+            $cevapMetni = implode("\n", array_column($g['mesajlar'], 'metin'));
+            $islemJson  = ['islemler' => array_column($g['islemler'], 'islem'), 'yapilan' => $yapilan];
+            if ($soru['kapali']) {
+                // Önceki karar geçmişte kalır
+                $islemJson['onceki'] = json_decode((string)$soru['islem'], true);
+                $cevapMetni = trim((string)$soru['cevap']) . "\n--- düzeltme " . date('d.m.Y H:i', $son['zaman']) . " ---\n" . $cevapMetni;
+            }
             if ($yaz) {
                 $this->db->update('dbo.WhatsappSkorSorular', [
                     'WhatsappSkorSorular_asama'        => $bilgi ? 'cevaplandi' : 'uygulandi',
-                    'WhatsappSkorSorular_cevap'        => implode("\n", array_column($g['mesajlar'], 'metin')),
+                    'WhatsappSkorSorular_cevap'        => $cevapMetni,
                     'WhatsappSkorSorular_cevaplayan'   => $son['kisi']['ad'],
                     'WhatsappSkorSorular_cevap_tarihi' => date('Y-m-d H:i:s', $son['zaman']),
-                    'WhatsappSkorSorular_islem'        => json_encode(['islemler' => array_column($g['islemler'], 'islem'), 'yapilan' => $yapilan], JSON_UNESCAPED_UNICODE),
+                    'WhatsappSkorSorular_islem'        => json_encode($islemJson, JSON_UNESCAPED_UNICODE),
                     'GuncellemeTarihi'                 => date('Y-m-d H:i:s'),
                 ], ['WhatsappSkorSorular_id' => $no]);
             }
             // Özelden kapatılan soru grupta da kapanır (soruyu yönetim görmüştü)
-            $rapor['grup'][] = "✅ #{$no} KONU KAPANDI: " . implode('; ', $yapilan);
-            if ($kanal === 'ozel') $rapor['ozel'][] = "✅ #{$no} KONU KAPANDI: " . implode('; ', $yapilan);
+            $baslik = $soru['kapali'] ? "🔁 #{$no} DÜZELTİLDİ, KONU KAPANDI: " : "✅ #{$no} KONU KAPANDI: ";
+            $rapor['grup'][] = $baslik . implode('; ', $yapilan);
+            if ($kanal === 'ozel') $rapor['ozel'][] = $baslik . implode('; ', $yapilan);
             if ($bilgi && $kanal === 'grup') {
                 $teknik[] = "#{$no} · " . (self::SORU_TURLERI[$soru['tur']] ?? $soru['tur']) . "\nSoru: " . self::kisalt($soru['metin'], 300)
                           . "\nCevap ({$son['kisi']['ad']}): " . implode(' / ', array_column($g['mesajlar'], 'metin'));
@@ -1743,6 +1877,21 @@ TXT;
             }
         }
 
+        // Geri sorular sorunun kaydına yazılır: mesaj yanıtlanmadan verilen kısa cevap ("2") da bu soruyla eşleşir.
+        // Kapanmış soruya düzeltmede geri sorulduysa soru yeniden açılır (hatırlatma sayacı baştan başlamaz)
+        foreach ($bekleyen as $no => $metin) {
+            $durum = json_decode((string)$acik[$no]['islem'], true) ?: [];
+            if ($acik[$no]['kapali']) {
+                $durum = ['onceki' => $durum, 'hatirlatma' => date('Y-m-d H:i', $bitis), 'teknik' => date('Y-m-d H:i', $bitis)];
+                $sonuc['cikti'] .= "  [YENIDEN ACILDI] #{$no}\n";
+            }
+            $durum['geri_soru']  = $metin;
+            $durum['geri_tarih'] = date('Y-m-d H:i', $bitis);
+            if ($yaz) $this->db->update('dbo.WhatsappSkorSorular', ['WhatsappSkorSorular_asama' => 'soruldu',
+                'WhatsappSkorSorular_islem' => json_encode($durum, JSON_UNESCAPED_UNICODE), 'GuncellemeTarihi' => date('Y-m-d H:i:s')],
+                ['WhatsappSkorSorular_id' => $no]);
+        }
+
         // Hiçbir işleme dönüşmeyen cevaplar kod değişikliği gerektirebilir; teknik kişiye iletilir
         if ($teknik) {
             $sonuc['teknik'] = "Şu cevaplar bir kurala dönüşmedi, yalnız not alındı. Kod değişikliği gerekebilir:\n\n" . implode("\n\n", $teknik);
@@ -1788,7 +1937,15 @@ TXT;
     {
         $veri = ['sorular' => [], 'mesajlar' => []];
         foreach ($acik as $s) {
-            $veri['sorular'][] = ['no' => (int)$s['id'], 'tur' => self::SORU_TURLERI[$s['tur']] ?? $s['tur'], 'metin' => $s['metin']];
+            $durum = json_decode((string)($s['islem'] ?? ''), true) ?: [];
+            $veri['sorular'][] = [
+                'no'           => (int)$s['id'],
+                'tur'          => self::SORU_TURLERI[$s['tur']] ?? $s['tur'],
+                'metin'        => $s['metin'],
+                'durum'        => $s['kapali'] ? 'kapalı' : 'açık',
+                'onceki_karar' => $s['kapali'] ? implode('; ', (array)($durum['yapilan'] ?? [])) : '',
+                'son_geri_soru'=> (string)($durum['geri_soru'] ?? ''),
+            ];
         }
         foreach ($mesajlar as $no => $m) {
             $veri['mesajlar'][] = ['mesaj_no' => $no, 'saat' => date('d.m H:i', $m['zaman']), 'kanal' => $m['kanal'], 'metin' => $m['metin'],
@@ -1813,6 +1970,8 @@ Her mesajın hangi soruya cevap olduğunu (soru_no) ve robotun ne yapması gerek
 - Cevap eksik, belirsiz veya çelişkiliyse o soruya işlem yazma; geri_sorular'a o sorunun numarasıyla (soru_no) kısa, net bir soru yaz. Hangi soruya ait olduğu belli değilse soru_no 0. Cevap tamamsa geri soru yazma. Sorularla ilgisiz sohbet için hiçbir şey yazma.
 - Cevap birden fazla işleme (ör. yoksay mı, başka bir ürün olarak sayılsın mı) götürecek şekilde okunabiliyorsa veya cevaptaki bir bilgi yazacağın işleme yansımıyorsa cevap belirsizdir; tahmin etme. Örnek: "X sayılmıyor, Y olarak yazılıyor" hem "X skora girmez" hem "X, Y olarak sayılır" demek olabilir. Geri soruda olası anlamları numaralı seçenek olarak yaz (her seçeneğin skora etkisiyle) ve numarayla cevap iste. Cevap yalnız bir numaraysa ve alıntıdaki robot mesajında numaralı seçenekler varsa o seçeneğin işlemini yaz.
 - Aynı soruya birden çok cevap varsa en son yazılan geçerlidir; öncekilerle çelişiyorsa yalnız sonuncunun işlemlerini yaz.
+- son_geri_soru dolu olan soruda robot daha önce geri soru sormuştur; cevap mesajı yanıtlamadan kısa yazılmış olabilir (ör. yalnız "2"). Böyle bir cevap tek bir sorunun son_geri_soru seçenekleriyle açıkça eşleşiyorsa o seçeneğin işlemini yaz; birden çok soruya uyuyorsa soru_no 0 ile hangisi olduğunu sor.
+- durum "kapalı" olan sorular daha önce karara bağlanmıştır (onceki_karar). Mesaj bu kararı açıkça düzeltmiyor veya değiştirmiyorsa (teşekkür, onay, sohbet) o soruya hiçbir şey yazma. Düzeltiyorsa yeni durumu tam olarak sağlayacak işlemleri yaz: önceki kararın skora etkisini geri al (ör. önceden eklenen adet için adet_duzelt, satis_say yerine satis_iptal) ve yenisini uygula.
 
 İşlem türleri (tur):
 - yoksay: bilinmeyen ürün skora girmesin, bir daha sorulmasın.
@@ -1919,7 +2078,10 @@ TXT;
             case 'es_ad':
                 $urun = $this->urunBul($i['urun']) ?? throw new RuntimeException("\"{$i['urun']}\" skordaki ürünlerde yok.");
                 $es   = trim($i['es_ad']) !== '' ? trim($i['es_ad']) : $urunSor();
-                if ($yaz) $this->esAdEkle($urun, $es);
+                if ($yaz) {
+                    $this->esAdEkle($urun, $es);
+                    $this->yoksaydanCikar($es);
+                }
                 $metin = "\"{$es}\" artık {$urun} sayılacak";
                 if ((int)$i['adet'] > 0) $metin .= '; ' . $this->kalemEkle($soru, $urun, (int)$i['adet'], $i['musteri'], $yaz);
                 return $metin;
@@ -1941,6 +2103,7 @@ TXT;
                         WHERE UrunKategorileri_id = ?
                     ", [$katsayi, $simdi, (int)$u[0]['id']]);
                     $this->urunler = null;
+                    if ($soru['tur'] === 'urun') $this->yoksaydanCikar(substr($soru['anahtar'], 5));
                 }
                 $metin = "{$u[0]['ad']} skora eklendi (puan katsayısı " . str_replace('.', ',', (string)$katsayi) . ')';
                 // Önizlemede ürün henüz skorda olmadığı için kalem yalnız anlatılır
@@ -2146,6 +2309,14 @@ TXT;
         $this->ayarlar[$anahtar] = $deger;
     }
 
+    /** Artık bir ürün sayılan ad yoksay listesinde kaldıysa çıkarılır (önceki "yoksay" kararı düzeltildiğinde) */
+    private function yoksaydanCikar(string $ad): void
+    {
+        $liste = (array)($this->ayarlar['yoksay'] ?? []);
+        $kalan = array_values(array_filter($liste, fn($y) => self::urunAnahtar((string)$y) !== self::urunAnahtar($ad)));
+        if (count($kalan) !== count($liste)) $this->ayarYaz('yoksay', $kalan);
+    }
+
     private static function kisalt(string $metin, int $uzunluk = 60): string
     {
         $metin = preg_replace('/\s+/u', ' ', $metin);
@@ -2168,27 +2339,44 @@ TXT;
         return $r;
     }
 
-    /** $govde null ise GET, değilse JSON gövdeli POST */
+    /**
+     * $govde null ise GET, değilse JSON gövdeli POST.
+     * Geçici hatalarda (bağlantı kurulamadı, ağ geçidi hatası, aşırı yük) TEKRAR_DENEME kez yeniden denenir.
+     * Zaman aşımı ve 500 yeniden denenmez: istek karşıya ulaşmış olabilir (mesaj iki kez gitmesin).
+     */
     private function istek(string $url, array $basliklar, ?array $govde, int $sure): array
     {
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER     => array_merge(['Content-Type: application/json'], $basliklar),
-            CURLOPT_TIMEOUT        => $sure,
-        ]);
-        if ($govde !== null) {
-            curl_setopt($ch, CURLOPT_POST, true);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($govde, JSON_UNESCAPED_UNICODE));
-        }
-        $cevap = curl_exec($ch);
-        $hata  = curl_error($ch);
-        $kod   = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-
         $adres = parse_url($url, PHP_URL_HOST);
-        if ($cevap === false) throw new RuntimeException("{$adres} bağlantı hatası: {$hata}");
-        if ($kod < 200 || $kod >= 300) throw new RuntimeException("{$adres} HTTP {$kod}: " . mb_substr($cevap, 0, 300));
+        for ($deneme = 0; ; $deneme++) {
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_HTTPHEADER     => array_merge(['Content-Type: application/json'], $basliklar),
+                CURLOPT_TIMEOUT        => $sure,
+            ]);
+            if ($govde !== null) {
+                curl_setopt($ch, CURLOPT_POST, true);
+                curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($govde, JSON_UNESCAPED_UNICODE));
+            }
+            $cevap = curl_exec($ch);
+            $hata  = curl_error($ch);
+            $no    = curl_errno($ch);
+            $kod   = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
 
-        return json_decode($cevap, true) ?? [];
+            // Plesk vekil sunucusu arka uç kapalıyken 404 + bad_gateway sayfası döner
+            $gecici = ($cevap === false && $no !== CURLE_OPERATION_TIMEDOUT)
+                   || in_array($kod, [429, 502, 503, 504, 529], true)
+                   || ($kod === 404 && str_contains((string)$cevap, 'bad_gateway'));
+            if ($gecici && $deneme < self::TEKRAR_DENEME) {
+                sleep(self::TEKRAR_BEKLE_SN * ($deneme + 1));
+                continue;
+            }
+
+            $ek = $deneme ? " ({$deneme} kez yeniden denendi)" : '';
+            if ($cevap === false) throw new RuntimeException("{$adres} bağlantı hatası: {$hata}{$ek}");
+            if ($kod < 200 || $kod >= 300) throw new RuntimeException("{$adres} HTTP {$kod}{$ek}: " . mb_substr($cevap, 0, 300));
+
+            return json_decode($cevap, true) ?? [];
+        }
     }
 }

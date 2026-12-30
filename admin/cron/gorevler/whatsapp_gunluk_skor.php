@@ -21,6 +21,9 @@
  * "Sesli mesaj" sorusu olarak yönetime sorulur.
  * Gün kapanışında öz denetim yapılır: günün tüm mesajları kayıtlı satışlarla yapay zekâya karşılaştırılır,
  * kaçırılan / yanlış adetli / satış olmayan mesajdan açılan kayıtlar da "Öz denetim" sorusu olarak gider.
+ * Gün kapanışında son DUZELTME_GUN günün gönderilmiş skoru tablodaki güncel hâlle karşılaştırılır; sonradan değişen
+ * (cevapla veya elle düzeltilen) günler skorun altına "ÖNCEKİ GÜNLERE DÜZELTME" bölümü olarak yazılır. Gönderilen hâl
+ * çıktıya "[SKOR] Y-m-d {json}" satırıyla kaydedilir.
  * Aynı soru ikinci kez sorulmaz. Hatalar ve cevap görevinin
  * CEVAP_SESSIZ_DK dakikadır çalışmaması yönetim grubuna değil, teknik_jid kişisine bildirilir.
  *
@@ -85,6 +88,20 @@ function gorev_whatsapp_gunluk_skor(array $params, $db): array
         $metin  = $skor->metin($satislar, $baslik, $skor->destekSayilari($skorGunu, $skorGunu));
         $ozet   = count($satislar) . ' satış';
 
+        // Gün kapanışında: önceki günlerin gönderilmiş skoru sonradan değiştiyse fark satırı eklenir
+        $duzeltme = ['metin' => '', 'gunler' => []];
+        if (!$ara) {
+            try {
+                $duzeltme = $skor->duzeltmeler($skorGunu);
+            } catch (Throwable $e) {
+                $cikti .= '[DUZELTME HATA] ' . $e->getMessage() . "\n";
+            }
+            if ($duzeltme['metin'] !== '') {
+                $metin  = $metin !== '' ? $metin . "\n\n" . WhatsappSkor::CIZGI . "\n\n" . $duzeltme['metin'] : '📊 ' . $duzeltme['metin'];
+                $ozet  .= ', ' . count($duzeltme['gunler']) . ' gün düzeltme';
+            }
+        }
+
         if ($metin === '') {
             $durumMetni = $onizleme ? 'Önizleme: satış yok' : 'Satış yok, skor gönderilmedi';
         } else {
@@ -95,6 +112,13 @@ function gorev_whatsapp_gunluk_skor(array $params, $db): array
                 $skor->gonder($hedef, $metin);
             }
             $durumMetni = ($onizleme ? 'Önizleme: ' : 'Skor gönderildi: ') . $ozet;
+        }
+
+        // Gönderilen hâl kaydedilir; sonraki düzeltmeler buna göre bulunur (önizleme çıktısı dikkate alınmaz)
+        if (!$ara) {
+            foreach ([$skorGunu => $skor->skorOzeti($satislar)] + $duzeltme['gunler'] as $gun => $o) {
+                $cikti .= "[SKOR] {$gun} " . json_encode($o ?: [], JSON_UNESCAPED_UNICODE) . "\n";
+            }
         }
 
         // Gün kapanışında: cumartesi haftalık, ayın son günü aylık özet (ozet parametresiyle elle de)

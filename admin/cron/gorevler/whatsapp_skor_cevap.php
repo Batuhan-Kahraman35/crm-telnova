@@ -18,10 +18,15 @@
  *
  * Yetkililerin sesli mesajları okunamaz; yazılı yazılması istenir.
  *
+ * Geri sorulan sorunun geri soru metni kaydına yazılır; mesaj yanıtlanmadan verilen kısa cevap ("2") da eşleşir.
+ * Son KAPALI_GUN günde kapanmış bir soru, mesajı yanıtlanarak veya #N yazılarak düzeltilirse yeniden ele alınır:
+ * düzeltme uygulanır ("🔁 #N DÜZELTİLDİ, KONU KAPANDI"), belirsizse soru yeniden açılıp geri sorulur.
+ * WhatsApp ve Claude isteklerinde geçici hatalar TEKRAR_DENEME kez yeniden denenir.
+ *
  * Teknik bildirimler (teknik_jid kişisine, yönetim grubuna değil):
  *   - yalnız not alınan, hiçbir işleme dönüşmeyen cevaplar (kod değişikliği gerekebilir)
  *   - günlük skorun beklenen saatinden GECIKME_DK sonra hâlâ başarılı çalışmamış olması
- *   - görevin hata vermesi (art arda hatalarda yalnız ilki)
+ *   - görevin hata vermesi (art arda hatalarda yalnız ilki) ve hatadan sonra yeniden düzelmesi
  *   - gruba hatırlatıldığı hâlde TEKNIK_SAAT saattir cevapsız sorular
  *
  * Cevapsız sorular HATIRLATMA_SAAT saat sonra gruba bir kez hatırlatılır (yalnız mesai saatlerinde).
@@ -83,6 +88,13 @@ function gorev_whatsapp_skor_cevap(array $params, $db): array
         // Günlük skor beklenen saatte çalışmadıysa teknik kişiye bildirilir
         if (!$onizleme) {
             foreach ($skor->kacanSkorlar($bitis) as $k) gorev_whatsapp_skor_cevap_teknik($skor, $k, $cikti);
+        }
+
+        // Hatadan sonra ilk başarılı çalışma: düzeldiği bildirilir
+        if (!$onizleme && $skor->oncekiHatali('whatsapp_skor_cevap')) {
+            $sonBasari = $skor->sonBasarili('whatsapp_skor_cevap');
+            gorev_whatsapp_skor_cevap_teknik($skor, 'Cevap görevi yeniden sorunsuz çalışıyor (' . date('d.m.Y H:i') . '). Hatadan önceki son başarılı çalışma: '
+                . ($sonBasari ? date('d.m.Y H:i', $sonBasari) : 'yok') . '; aradaki cevaplar bu çalışmada okundu.', $cikti);
         }
 
         $durum = $sonuc['mesaj'] ? "{$sonuc['mesaj']} cevap, {$sonuc['islenen']} soru işlendi" : 'Yeni cevap yok';
