@@ -26,6 +26,8 @@
  * Ürünler: UrunKategorileri (skor_sira dolu olanlar, eş adlar skor_es_adlar).
  * Puan = adet × skor_katsayi (ör. M2M 0,20); katsayısı 1 olmayan ürünün puanı ayrıca yazılır.
  * Kişi adı: Kullanicilar (kullanici_whatsapp_lid, yoksa telefonun son 10 hanesi).
+ * Gizli kimlikle (@lid) yazan kişi grup üye listesindeki telefonundan bulunursa ve CRM'de
+ * kullanici_whatsapp_lid boşsa kimliği oraya yazılır (önizlemede yalnız raporlanır).
  * API anahtarı: Entegrasyonlar (tip = anthropic).
  *
  * Düzenlenen mesajların yeni metni WhatsApp tarafından şifreli iletilir ve
@@ -90,6 +92,7 @@ class WhatsappSkor
     private $kisiler  = null;
     private $hafiza   = null;
     private $uyeler   = [];
+    private $yeniKimlik = [];   // kullanıcı id => telefonla bulunan, CRM'de boş olan gizli kimlik
 
     public function __construct($db)
     {
@@ -221,6 +224,7 @@ class WhatsappSkor
                 $duzenlendi = isset($duzenlenen[$m['id']]);
                 $ilk = $this->oncekiSatis($kisi['id'] ?? null, $m['jid'], $b['musteri'], array_keys($kalemler), $m['zaman'], $m['id']);
                 $satis = [
+                    'destek'   => array_values(array_unique(array_filter(array_map(fn($e) => preg_replace('/\D/', '', (string)$e), $b['etiketler'] ?? [])))),
                     'mesaj'    => $m['id'],
                     'zaman'    => $m['zaman'],
                     'gun'      => $this->skorGunu($m['zaman']),
@@ -234,7 +238,9 @@ class WhatsappSkor
                 $sira[$m['id']] = ($sira[$m['id']] ?? 0) + 1;
 
                 if ($yaz) {
-                    $satis['id'] = $this->satisYaz($m, $sira[$m['id']], $kisi['id'] ?? null, $satis, $duzenlendi, $b['etiketler'] ?? []);
+                    $satis['id'] = $this->satisYaz($m, $sira[$m['id']], $kisi['id'] ?? null, $satis, $duzenlendi);
+                } else {
+                    foreach ($satis['destek'] as $no) $this->kisiBul($no . '@lid'); // önizlemede de CRM'e yazılacak kimlikler listelensin
                 }
                 $yeni[] = $satis;
 
@@ -283,11 +289,11 @@ class WhatsappSkor
         }
 
         return ['yeni' => $yeni, 'sorular' => $sorular, 'atlananlar' => $atlananlar,
-                'mesaj_sayisi' => count($mesajlar), 'ayiklanan' => count($adaylar)];
+                'mesaj_sayisi' => count($mesajlar), 'ayiklanan' => count($adaylar), 'kimlik' => $this->kimlikleriYaz($yaz)];
     }
 
     /** Satışı kalemleri ve etiketlenen destek kişileriyle tek işlemde yazar; satış id'sini döner */
-    private function satisYaz(array $m, int $sira, ?int $kullaniciId, array $satis, bool $duzenlendi, array $etiketler): int
+    private function satisYaz(array $m, int $sira, ?int $kullaniciId, array $satis, bool $duzenlendi): int
     {
         $baglanti = $this->db->getConnection();
         if (!sqlsrv_begin_transaction($baglanti)) throw new RuntimeException('Satış kaydı için işlem başlatılamadı.');
@@ -312,7 +318,7 @@ class WhatsappSkor
                     'WhatsappSkorSatisKalemleri_adet'     => $adet,
                 ]);
             }
-            foreach (array_unique(array_filter(array_map(fn($e) => preg_replace('/\D/', '', (string)$e), $etiketler))) as $no) {
+            foreach ($satis['destek'] ?? [] as $no) {
                 $this->db->insert('dbo.WhatsappSkorSatisDestek', [
                     'WhatsappSkorSatisDestek_satis_id'     => $id,
                     'WhatsappSkorSatisDestek_kullanici_id' => $this->kisiBul($no . '@lid')['id'] ?? null,
@@ -799,7 +805,7 @@ TXT;
 
     /**
      * Haftalık gelişim raporu (teknik kişiye): $skorGunu ile biten 7 skor gününde satış kayıtları, sorulan ve
-     * kapanan sorular, öğrenilen talimatlar, öz denetim bulguları, cevapsız sorular ve görev hataları.
+     * kapanan sorular, robotun hata göstergeleri ve oranı, öğrenilen talimatlar, cevapsız sorular ve görev hataları.
      */
     public function gelisimRaporu(string $skorGunu): string
     {
@@ -848,11 +854,42 @@ TXT;
             GROUP BY g.CronGorevler_GorevKodu
         ", [$bas, $bitis]) as $r) $hata[$r['kod']] = [(int)$r['n'], (int)$r['hata']];
 
+        // Robotun hata göstergeleri: kendi bulduğu (öz denetim), yönetimin bildirdiği, kapandıktan sonra düzeltilen
+        // veya yeniden açılan konular ve gönderilmiş skora sonradan yapılan düzeltmeler
+        $bulgu = $this->db->fetchOne("
+            SELECT SUM(CASE WHEN WhatsappSkorSorular_tur = 'denetim' THEN 1 ELSE 0 END) AS denetim,
+                   SUM(CASE WHEN WhatsappSkorSorular_tur IN ('itiraz', 'duzeltme', 'toplam') THEN 1 ELSE 0 END) AS bildirim
+            FROM dbo.WhatsappSkorSorular
+            WHERE Durum = 1 AND OlusturmaTarihi >= ? AND OlusturmaTarihi < ?
+        ", [$bas, $bitis]);
+        $denetim  = (int)($bulgu['denetim'] ?? 0);
+        $bildirim = (int)($bulgu['bildirim'] ?? 0);
+        $acilan   = (int)($this->db->fetchOne("
+            SELECT COUNT(*) AS n FROM dbo.WhatsappSkorSorular
+            WHERE Durum = 1 AND WhatsappSkorSorular_islem LIKE '%\"onceki\":%' AND GuncellemeTarihi >= ? AND GuncellemeTarihi < ?
+        ", [$bas, $bitis])['n'] ?? 0);
+        // Gönderilmiş skorda sonradan değişen kişi-gün satırları (kapanış çıktısındaki "ÖNCEKİ GÜNLERE DÜZELTME" bölümü)
+        $duzeltilen = 0;
+        foreach ($this->db->fetchAll("
+            SELECT l.CronCalismaLog_Cikti AS cikti FROM dbo.CronCalismaLog l
+            INNER JOIN dbo.CronGorevler g ON g.CronGorevler_Id = l.CronCalismaLog_GorevId
+            WHERE g.CronGorevler_GorevKodu = 'whatsapp_gunluk_skor' AND l.CronCalismaLog_CalismaDurum = 1
+              AND ISNULL(l.CronCalismaLog_Parametreler, '') NOT LIKE '%\"onizleme\":1%'
+              AND l.CronCalismaLog_Cikti LIKE N'%ÖNCEKİ GÜNLERE DÜZELTME%'
+              AND l.CronCalismaLog_BaslangicTarihi >= ? AND l.CronCalismaLog_BaslangicTarihi < ?
+        ", [$bas, $bitis]) as $r) {
+            $duzeltilen += preg_match_all('/^\d\d\.\d\d · .+ → /mu', (string)$r['cikti']);
+        }
+        $sayilan = $satis['sayildi'] ?? 0;
+
         $satir = fn(array $h, string $kod) => isset($h[$kod]) ? "{$h[$kod][0]} çalışma, {$h[$kod][1]} hata" : 'çalışmadı';
         $metin  = "Haftalık gelişim raporu (" . date('d.m', strtotime($gunBas)) . ' - ' . date('d.m.Y', strtotime($skorGunu)) . ")\n\n";
         $metin .= "Satış kayıtları: " . ($satis['sayildi'] ?? 0) . ' sayıldı, ' . ($satis['mukerrer'] ?? 0) . ' mükerrer, ' . ($satis['iptal'] ?? 0) . " iptal\n";
         $metin .= "Sorulan: " . ($tur ? implode(', ', $tur) : 'yok') . "\n";
         $metin .= "Kapanan: " . ($kapanan['uygulandi'] ?? 0) . ' uygulandı, ' . ($kapanan['cevaplandi'] ?? 0) . " not alındı\n";
+        $metin .= "Hata göstergeleri: öz denetim bulgusu {$denetim}, yönetim bildirimi (itiraz/düzeltme/toplam) {$bildirim}, kapandıktan sonra düzeltilen/yeniden açılan konu {$acilan}\n";
+        $metin .= "Hata oranı (gönderildikten sonra düzeltilen kişi-gün satırı / sayılan satış): "
+                . ($sayilan ? "{$duzeltilen} / {$sayilan} (%" . number_format($duzeltilen * 100 / $sayilan, 1, ',', '.') . ')' : "{$duzeltilen} / 0") . "\n";
         $metin .= "Cevap bekleyen: " . count($acik) . ($acik ? ' (en eskisi #' . $acik[0]['id'] . ', ' . date('d.m', strtotime($acik[0]['t'])) . ')' : '') . "\n";
         $metin .= "Öğrenilen talimat: " . ($talimat ? "\n" . implode("\n", array_map(fn($t) => "- {$t}", $talimat)) : 'yok') . "\n";
         $metin .= "Skor görevi: " . $satir($hata, 'whatsapp_gunluk_skor') . "\nCevap görevi: " . $satir($hata, 'whatsapp_skor_cevap');
@@ -1058,8 +1095,9 @@ TXT;
 
     /**
      * [$bas, $bit] skor günlerinde sayılan satışlara etiketlenen destek kişileri: ad => satış sayısı (çoktan aza)
+     * $ek: tabloya yazılmamış satışlar (önizlemede kaydet()'in "yeni" listesi), sayıma eklenir
      */
-    public function destekSayilari(string $bas, string $bit): array
+    public function destekSayilari(string $bas, string $bit, array $ek = []): array
     {
         $sayilar = [];
         foreach ($this->db->fetchAll("
@@ -1074,6 +1112,13 @@ TXT;
             $ad = ($r['kullanici_id'] !== null ? $this->kisiAdiId((int)$r['kullanici_id']) : null)
                 ?? $this->kisiBul((string)$r['jid'])['ad'] ?? 'TANIMSIZ ' . substr(self::kimlik((string)$r['jid']), -4);
             $sayilar[$ad] = ($sayilar[$ad] ?? 0) + (int)$r['n'];
+        }
+        foreach ($ek as $s) {
+            if ($s['asama'] !== 'sayildi' || $s['gun'] < $bas || $s['gun'] > $bit) continue;
+            foreach ($s['destek'] as $no) {
+                $ad = $this->kisiBul($no . '@lid')['ad'] ?? 'TANIMSIZ ' . substr($no, -4);
+                $sayilar[$ad] = ($sayilar[$ad] ?? 0) + 1;
+            }
         }
         arsort($sayilar);
         return $sayilar;
@@ -1235,10 +1280,12 @@ TXT;
         if ($kimlik === '') return null;
         $id = $this->kisiler['lid'][$kimlik] ?? null;
 
-        // Gizli kimlikte (@lid) telefon grup üye listesinden bulunur
+        // Gizli kimlikte (@lid) telefon grup üye listesinden bulunur; CRM'de kimliği boşsa yazılmak üzere tutulur
         if ($id === null) {
-            $tel = str_ends_with($jid, '@lid') ? ($this->grupUyeleri($grup)[$kimlik] ?? '') : substr($kimlik, -10);
+            $lidli = str_ends_with($jid, '@lid');
+            $tel = $lidli ? ($this->grupUyeleri($grup)[$kimlik] ?? '') : substr($kimlik, -10);
             $id  = $this->kisiler['tel'][$tel] ?? null;
+            if ($id !== null && $lidli && !isset($this->kisiler['lidli'][$id])) $this->yeniKimlik[$id] = $kimlik;
         }
         return $id === null ? null : ['id' => $id, 'ad' => $this->kisiler['ad'][$id]];
     }
@@ -1255,7 +1302,7 @@ TXT;
     {
         if ($this->kisiler !== null) return;
 
-        $this->kisiler = ['lid' => [], 'tel' => [], 'ad' => []];
+        $this->kisiler = ['lid' => [], 'tel' => [], 'ad' => [], 'lidli' => []];
         foreach ($this->db->fetchAll("
             SELECT kullanici_id, kullanici_ad, kullanici_soyad, kullanici_telefon, kullanici_whatsapp_lid, kullanici_durum
             FROM dbo.Kullanicilar
@@ -1270,8 +1317,32 @@ TXT;
             $lid = self::kimlik((string)$k['kullanici_whatsapp_lid']);
             $tel = substr(preg_replace('/\D/', '', (string)$k['kullanici_telefon']), -10);
             if ($lid !== '')         $this->kisiler['lid'][$lid] = $id;
+            if ($lid !== '')         $this->kisiler['lidli'][$id] = true;
             if (strlen($tel) === 10) $this->kisiler['tel'][$tel] = $id;
         }
+    }
+
+    /**
+     * Telefonla bulunan kişilerin boş WhatsApp kimliğini CRM'e yazar ($yaz kapalıysa yalnız listeler).
+     * @return array "AD (…1234)" satırları
+     */
+    private function kimlikleriYaz(bool $yaz): array
+    {
+        $this->kisileriYukle();
+        $liste = [];
+        foreach ($this->yeniKimlik as $id => $kimlik) {
+            if ($yaz) {
+                $this->db->execute("
+                    UPDATE dbo.Kullanicilar SET kullanici_whatsapp_lid = ?, kullanici_guncelleme_tarihi = ?
+                    WHERE kullanici_id = ? AND ISNULL(kullanici_whatsapp_lid, '') = ''
+                ", [$kimlik, date('Y-m-d H:i:s'), $id]);
+                $this->kisiler['lid'][$kimlik] = $id;
+                $this->kisiler['lidli'][$id]   = true;
+            }
+            $liste[] = $this->kisiler['ad'][$id] . ' (…' . substr($kimlik, -4) . ')';
+        }
+        $this->yeniKimlik = [];
+        return $liste;
     }
 
     /** Adı Türkçe kurala göre büyük harfe çevirir */
@@ -1903,6 +1974,7 @@ TXT;
                 }
             }
         }
+        foreach ($this->kimlikleriYaz($yaz) as $k) $sonuc['cikti'] .= "  [KIMLIK] CRM'e " . ($yaz ? 'yazılan' : 'yazılacak') . " WhatsApp kimliği: {$k}\n";
         return $sonuc;
     }
 
@@ -2194,7 +2266,7 @@ TXT;
                 if ($yaz) {
                     $m = ['id' => $cevap['id'], 'jid' => 'crm:' . $k['id'], 'zaman' => $cevap['zaman']];
                     $this->satisYaz($m, $this->sonrakiSira($cevap['id']), $k['id'],
-                        ['gun' => $skorGunu, 'musteri' => $musteri, 'asama' => 'sayildi', 'ilk' => null, 'kalemler' => $kalemler], false, []);
+                        ['gun' => $skorGunu, 'musteri' => $musteri, 'asama' => 'sayildi', 'ilk' => null, 'kalemler' => $kalemler], false);
                 }
                 return date('d.m', strtotime($skorGunu)) . " skoruna {$k['ad']} adına {$musteri}: " . $this->kalemMetni($kalemler) . ' ekledim';
         }
@@ -2233,7 +2305,7 @@ TXT;
         $musteri = trim($musteri) !== '' ? trim($musteri) : '-';
         if ($yaz) {
             $this->satisYaz($m, $this->sonrakiSira($m['id']), $kisi['id'] ?? null,
-                ['gun' => $gun, 'musteri' => $musteri, 'asama' => 'sayildi', 'ilk' => null, 'kalemler' => [$urun => $adet]], false, []);
+                ['gun' => $gun, 'musteri' => $musteri, 'asama' => 'sayildi', 'ilk' => null, 'kalemler' => [$urun => $adet]], false);
         }
         return date('d.m', strtotime($gun)) . ' skoruna ' . ($kisi['ad'] ?? 'TANIMSIZ ' . substr(self::kimlik($m['jid']), -4))
              . " - {$musteri}: {$adet} {$urun} ekledim";

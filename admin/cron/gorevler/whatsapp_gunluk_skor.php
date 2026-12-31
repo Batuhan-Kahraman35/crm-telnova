@@ -10,7 +10,8 @@
  *
  * Gün kapanmadan (kesim saatinden önce) yapılan çalışma "(SS:DD ARA RAPOR)" başlığıyla gider.
  * Gün kapanışında skor günü cumartesiyse haftalık (pazartesi–cumartesi), ayın son günüyse aylık özet de gönderilir.
- * Haftalık özetle birlikte robotun haftalık gelişim raporu teknik_jid kişisine gider.
+ * Haftalık özetle birlikte robotun haftalık gelişim raporu (hata göstergeleri ve oranı dahil) teknik_jid kişisine gider.
+ * Telefonla eşleşen kişinin CRM'de boş olan WhatsApp kimliği kullanici_whatsapp_lid alanına yazılır ([KIMLIK]).
  * Aralıkta satış yoksa skor gönderilmez.
  * Hat sessizlik_dk (varsayılan 180) dakikadır gelen mesaj almıyorsa skor gönderilmez
  * (tarih verilen geçmiş gün çalışmalarında kontrol edilmez).
@@ -81,11 +82,12 @@ function gorev_whatsapp_gunluk_skor(array $params, $db): array
         }
         foreach ($sonuc['atlananlar'] as $a) $cikti .= "  [ATLANAN] {$a}\n";
         foreach ($sonuc['sorular'] as $s)    $cikti .= "  [SORU] {$s['anahtar']}\n";
+        foreach ($sonuc['kimlik'] as $k)     $cikti .= "  [KIMLIK] CRM'e " . ($onizleme ? 'yazılacak' : 'yazılan') . " WhatsApp kimliği: {$k}\n";
 
-        // Gün kapanmadan yapılan çalışma ara rapordur; destek sayıları tablodan (önizlemede yeni satışlarınki yok)
+        // Gün kapanmadan yapılan çalışma ara rapordur; destek sayıları tablodan (önizlemede yazılmamış yeni satışlarınki eklenir)
         $ara    = $bitis < $bas + 86400;
         $baslik = WhatsappSkor::SKOR_BASLIK . ($ara ? ' (' . date('H:i', $bitis) . ' ARA RAPOR)' : '');
-        $metin  = $skor->metin($satislar, $baslik, $skor->destekSayilari($skorGunu, $skorGunu));
+        $metin  = $skor->metin($satislar, $baslik, $skor->destekSayilari($skorGunu, $skorGunu, $onizleme ? $sonuc['yeni'] : []));
         $ozet   = count($satislar) . ' satış';
 
         // Gün kapanışında: önceki günlerin gönderilmiş skoru sonradan değiştiyse fark satırı eklenir
